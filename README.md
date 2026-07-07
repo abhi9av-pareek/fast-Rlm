@@ -330,8 +330,8 @@ Inside the REPL the agent gets a small, lazy discovery API (the step-0 probe onl
 from fast_rlm import run, RLMConfig
 
 config = RLMConfig.default()
-config.primary_agent = "minimax/minimax-m2.5"
-config.sub_agent = "minimax/minimax-m2.5"
+config.primary_agent = "qwen3:8b"
+config.sub_agent = "qwen3:8b"
 config.max_depth = 5
 config.max_money_spent = 2.0
 

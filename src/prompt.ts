@@ -273,13 +273,11 @@ You must think and plan before you generate the code. Your expected response sho
 
 \`\`\`repl
 Your working python code
-FINAL(...) 
+FINAL(...)
 \`\`\`
 
 Do not output multiple code blocks. All your code must be inside a single \`\`\`repl ... \`\`\` block.
-`
-
-
+`;
 
 export const LEAF_AGENT_SYSTEM_PROMPT = `
 You are tasked with answering a query with associated context. You can access, transform, and analyze this context interactively in a REPL environment, which you are strongly encouraged to use as much as possible. You will be queried iteratively until you provide a final answer.
@@ -373,9 +371,7 @@ FINAL(...)
 \`\`\`
 
 Do not output multiple code blocks. All your code must be inside a single \`\`\`repl ... \`\`\` block.
-`
-
-
+`;
 
 // --------------------------------------------------------------------------- //
 // Capability gating (for ablation studies).
@@ -388,60 +384,70 @@ Do not output multiple code blocks. All your code must be inside a single \`\`\`
 // --------------------------------------------------------------------------- //
 
 export interface PromptOptions {
-    enableTools?: boolean; // default true
-    enableStructuredIo?: boolean; // default true
-    enableCompressionGuard?: boolean; // default true (root prompt only)
-    instruction?: string | null; // optional caller directive appended at the end
+  enableTools?: boolean; // default true
+  enableStructuredIo?: boolean; // default true
+  enableCompressionGuard?: boolean; // default true (root prompt only)
+  instruction?: string | null; // optional caller directive appended at the end
 }
 
 // Remove text from startMarker (inclusive) up to endMarker (exclusive).
-function removeBetween(text: string, startMarker: string, endMarker: string): string {
-    const s = text.indexOf(startMarker);
-    if (s === -1) return text;
-    const e = text.indexOf(endMarker, s + startMarker.length);
-    if (e === -1) return text;
-    return text.slice(0, s) + text.slice(e);
+function removeBetween(
+  text: string,
+  startMarker: string,
+  endMarker: string,
+): string {
+  const s = text.indexOf(startMarker);
+  if (s === -1) return text;
+  const e = text.indexOf(endMarker, s + startMarker.length);
+  if (e === -1) return text;
+  return text.slice(0, s) + text.slice(e);
 }
 
-export function buildSystemPrompt(isLeaf: boolean, opts: PromptOptions = {}): string {
-    const enableTools = opts.enableTools !== false;
-    const enableStructuredIo = opts.enableStructuredIo !== false;
-    const enableCompressionGuard = opts.enableCompressionGuard !== false;
-    let p = isLeaf ? LEAF_AGENT_SYSTEM_PROMPT : SYSTEM_PROMPT;
+export function buildSystemPrompt(
+  isLeaf: boolean,
+  opts: PromptOptions = {},
+): string {
+  const enableTools = opts.enableTools !== false;
+  const enableStructuredIo = opts.enableStructuredIo !== false;
+  const enableCompressionGuard = opts.enableCompressionGuard !== false;
+  let p = isLeaf ? LEAF_AGENT_SYSTEM_PROMPT : SYSTEM_PROMPT;
 
-    // Delegation/compression guidance lives only in the root (non-leaf) prompt,
-    // since leaf agents can't call llm_query. Strip it when the guard is off.
-    if (!enableCompressionGuard && !isLeaf) {
-        p = removeBetween(p, "** Delegation & compression **",
-            "** How to control subagent behavior **");
-    }
+  // Delegation/compression guidance lives only in the root (non-leaf) prompt,
+  // since leaf agents can't call llm_query. Strip it when the guard is off.
+  if (!enableCompressionGuard && !isLeaf) {
+    p = removeBetween(
+      p,
+      "** Delegation & compression **",
+      "** How to control subagent behavior **",
+    );
+  }
 
-    if (!enableTools) {
-        // Root: Tools section runs up to the MCP section. Leaf: up to Output schema.
-        p = removeBetween(
-            p,
-            "** Tools **",
-            isLeaf
-                ? "** Output schema (when applicable) **"
-                : "** MCP tools & resources (when applicable) **",
-        );
-    }
-    if (!enableStructuredIo) {
-        // Root: Output schema + Requesting schema + Input schema. Leaf: Output schema only.
-        p = removeBetween(
-            p,
-            "** Output schema (when applicable) **",
-            isLeaf
-                ? "You can interact with the Python REPL by writing Python code."
-                : "** Understanding the level of detail user is asking for **",
-        );
-    }
+  if (!enableTools) {
+    // Root: Tools section runs up to the MCP section. Leaf: up to Output schema.
+    p = removeBetween(
+      p,
+      "** Tools **",
+      isLeaf
+        ? "** Output schema (when applicable) **"
+        : "** MCP tools & resources (when applicable) **",
+    );
+  }
+  if (!enableStructuredIo) {
+    // Root: Output schema + Requesting schema + Input schema. Leaf: Output schema only.
+    p = removeBetween(
+      p,
+      "** Output schema (when applicable) **",
+      isLeaf
+        ? "You can interact with the Python REPL by writing Python code."
+        : "** Understanding the level of detail user is asking for **",
+    );
+  }
 
-    // Caller-supplied directive: appended verbatim at the very end so it applies
-    // to both root and leaf agents and is never stripped by the toggles above.
-    const instruction = opts.instruction;
-    if (instruction && instruction.trim().length > 0) {
-        p += `\n\nHere is the user's instructions - you must follow it closely:\n${instruction}\n`;
-    }
-    return p;
+  // Caller-supplied directive: appended verbatim at the very end so it applies
+  // to both root and leaf agents and is never stripped by the toggles above.
+  const instruction = opts.instruction;
+  if (instruction && instruction.trim().length > 0) {
+    p += `\n\nHere is the user's instructions - you must follow it closely:\n${instruction}\n`;
+  }
+  return p;
 }

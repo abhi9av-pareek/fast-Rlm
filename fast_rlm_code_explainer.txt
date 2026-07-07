@@ -1,0 +1,357 @@
+================================================================================
+          FAST-RLM: COMPLETE CODE & CONCEPTS EXPLAINER (EASY VERSION)
+================================================================================
+Author: Antigravity AI Pair
+Target Audience: Faculty, Students, and Developers
+Date: June 28, 2026
+Workspace Path: /Users/abhi9av/Desktop/fast-rlm
+================================================================================
+
+This document breaks down the entire codebase of fast-rlm into simple English,
+explaining the flow of data, the purpose of each file, and how the underlying
+technologies (Python, Deno TypeScript, WebAssembly, and LLMs) connect.
+
+--------------------------------------------------------------------------------
+1. VISUAL FLOW DIAGRAMS (HOW IT WORKS UNDER THE HOOD)
+--------------------------------------------------------------------------------
+
+DIAGRAM A: THE STARTUP FLOW (How Python triggers Deno)
+======================================================
+
+  [Your Python Script]
+          │
+          │ 1. You write: fast_rlm.run("Solve X", tools=[my_tool])
+          ▼
+  [fast_rlm/_runner.py]
+          │ 2. Reads configuration defaults from rlm_config.yaml
+          │ 3. Uses inspect.getsource(my_tool) to extract tool's code as text
+          │ 4. Writes tools and configurations to temporary JSON/YAML files
+          │ 5. Spawns Deno subprocess: `deno run src/subagents.ts`
+          ▼
+  [src/subagents.ts (Deno)]
+          │ 6. Deno starts running and reads the configuration files
+          ▼
+     [Pyodide WASM]
+            7. Deno loads the WebAssembly Python interpreter inside its process
+
+
+DIAGRAM B: THE REPL LOOP STEP (How Deno runs LLM-generated code)
+================================================================
+
+             +-------------------------------------------------+
+             |             [src/subagents.ts (Deno)]           |
+             |                                                 |
+             |             1. Combines System Prompt           |
+             |                + Conversation History           |
+             |                         │                       |
+             |                         ▼                       |
+             |                  [Call LLM API]                 |
+             |                         │                       |
+             |        2. LLM replies with Python code          |
+             |           wrapped in ```repl ... ```            |
+             |                         │                       |
+             |                         ▼                       |
+             |           [Execute code in Pyodide]             |
+             |                         │                       |
+             |       3. Captures output & error streams        |
+             |                         │                       |
+             |                         ▼                       |
+             |            4. Did code call FINAL()?            |
+             |               /                   \             |
+             |             YES                    NO           |
+             |             /                       \           |
+             |      [Is schema valid?]       [Append output    |
+             |       /            \           to history and   |
+             |     YES             NO         loop again]      |
+             |     /                \                          |
+             |  [Exit]       [Show error details               |
+             |                to LLM & loop again]             |
+             +-------------------------------------------------+
+
+
+DIAGRAM C: THE RECURSION FLOW (Spawning child subagents)
+========================================================
+
+  [Parent Agent (Depth 0 REPL)]
+          │
+          │ 1. LLM writes Python: `result = await llm_query("Count A", instruction="Find A")`
+          ▼
+  [JS/TS Bridge (__js_llm_query__)]
+          │ 2. Pyodide WASM sends the data out to Deno host environment
+          ▼
+  [Child Subagent (Depth 1 REPL)]
+          │ 3. Deno spins up a SECOND, completely isolated Pyodide WASM sandbox
+          │ 4. Child Agent goes through its own multi-turn REPL loop to solve "Count A"
+          │ 5. Child calls `FINAL(count_result)`
+          ▼
+  [JS/TS Bridge (Return Path)]
+          │ 6. Value `count_result` is passed back across the WASM boundary
+          ▼
+  [Parent Agent (Depth 0 REPL)]
+          │ 7. The Python variable `result` now holds the value `count_result`
+          │ 8. Parent continues execution from its Jupyter-like memory state!
+
+
+DIAGRAM D: THE COMPRESSION GUARD (Saving tokens and costs)
+==========================================================
+
+  [Parent REPL calls llm_query(big_data)]
+          │
+          │ 1. Parent attempts to delegate context to child
+          ▼
+  [Compression Guard check]
+          │ 2. Is child context size >= 60% of parent context size?
+          ├───────────────────────────────┐
+          │ (YES: Tripped!)               │ (NO: Safe!)
+          ▼                               ▼
+  [Self-Confirm Prompt to LLM]      [Launch Child Subagent]
+          │
+          │ 3. "Do you confirm you want to pass this large data without summarizing?"
+          │
+          ├───────────────────────────────┐
+          ▼ (If YES)                      ▼ (If NO)
+  [Launch Child Subagent]           [Reject delegation and raise error]
+                                    "Please write Python code to compress/filter
+                                     the data in your own REPL first!"
+
+
+--------------------------------------------------------------------------------
+2. CODE EXPLANATION IN SIMPLE ENGLISH
+--------------------------------------------------------------------------------
+
+================================================================================
+SECTION 2.1: PYTHON FRONTEND & RUNNER (fast_rlm/_runner.py)
+================================================================================
+
+What is the goal of this file?
+- It is the entry point that developers use in their Python code. It is written 
+  in Python so that the developer doesn't have to write TypeScript. It handles 
+  pre-processing (loading files, checking Deno, extracting tools) and starts 
+  the TypeScript engine.
+
+Key parts of the code explained:
+
+- `class RLMConfig:`
+  A standard Python dataclass containing parameters like model names, timeouts, 
+  recursion limits (`max_depth`), step budgets (`max_calls_per_subagent`), and 
+  ablation flags.
+  - `RLMConfig.default()` loads default settings from `rlm_config.yaml`.
+
+- `_check_deno()`:
+  Uses Python's `shutil.which("deno")` to search your operating system's PATH. 
+  If Deno isn't installed, it raises a clear error showing how to install it.
+
+- `_extract_tool_source(tool)`:
+  Uses Python's `inspect.getsource(tool)` library. 
+  If you pass a Python function as a tool:
+  ```python
+  def calculate_tax(amount):
+      return amount * 0.1
+  ```
+  This function reads the actual file containing your code and gets the raw text 
+  `"def calculate_tax(amount):\n    return amount * 0.1"`. This code string is 
+  then passed to the Pyodide sandbox to recreate the function inside WASM!
+
+- `run(...)`:
+  This is the main function. 
+  1. Resolves input files: if you pass `input_file="data.json"`, it reads the file.
+  2. Merges user overrides with `rlm_config.yaml`.
+  3. Validates that a `primary_agent` model is set.
+  4. Generates temporary files to write out the merged configurations, custom 
+     tool code strings, and output schemas.
+  5. Spawns Deno in a subprocess via `subprocess.run()`, piping the query/data 
+     as input and reading the results JSON file when Deno completes.
+
+
+================================================================================
+SECTION 2.2: DENO RUNTIME & PYODIDE SANDBOX (src/subagents.ts)
+================================================================================
+
+What is the goal of this file?
+- This is the engine room. It is written in TypeScript and runs under Deno. It 
+  spawns Pyodide (WASM Python), sets up bridges so Deno and Pyodide can talk to 
+  each other, and manages the execution loop for both the root agent and 
+  recursive subagents.
+
+Key parts of the code explained:
+
+- Loading Pyodide & Micropip (lines 169-190):
+  Loads the WebAssembly Python interpreter. It then immediately boots `micropip` 
+  (Pyodide's package installer) and runs:
+  ```python
+  import micropip
+  await micropip.install(["requests", "httpx"])
+  ```
+  This downloads and installs pure-Python wheels of `requests` and `httpx` inside 
+  the browser/Deno virtual environment. Pyodide-HTTP patches these libraries so 
+  any call to `requests.get` gets routed out to Deno's native `fetch` client.
+
+- JS-to-Python Bridge Functions (`pyodide.globals.set`):
+  Pyodide runs in a sandbox. To let the sandboxed Python code talk to the outside 
+  world, we inject JavaScript callbacks as global Python variables:
+  1. `__js_llm_query__`: Linked to `js_llm_query` in TS. When Python code runs 
+     `await llm_query()`, it calls this JS function, which compiles a new agent 
+     prompt, runs token checks, and spawns a new `subagent()` TS function call.
+  2. `__js_batch_confirm__`: Linked to `js_batch_confirm` in TS. Checks if a 
+     batch of parallel subagent calls violates the compression ratio.
+  3. `__js_mcp_call__`: Bridges Pyodide to Model Context Protocol server tools.
+
+- Injected Python Setup Code (`setup_code` string, lines 384-560):
+  Before the LLM starts writing code, Deno executes a setup script inside Pyodide 
+  to build the REPL environment:
+  - Injects `context` variable.
+  - Defines `FINAL(x)`: Sets a global variable `__final_result__` and sets a flag 
+    `__final_result_set__ = True` so Deno knows the agent has finished its task.
+  - Defines `print(*args)` override: If you print a Pydantic model, list, or dict, 
+    it formats it as readable indented JSON. It also catches printing errors to 
+    prevent crashes.
+  - Defines `_LazyQuery` and `llm_query()` wrapper: Returns a lazy awaitable 
+    object. Awaiting it fires the JS LLM query bridge.
+  - Defines `batch_llm_query(*queries)`: Bundles the subagent context sizes, 
+    runs a single `__js_batch_confirm__` check, and executes them in parallel 
+    using python's `asyncio.gather`.
+  - Injects `_guarded_gather`: Protects the loop. If the model mistakenly tries 
+    to pass `llm_query` handles to `asyncio.gather` directly, this raises a 
+    meaningful error telling the model to use `batch_llm_query` instead.
+
+- Injected MCP Helper Functions (lines 575-648):
+  If MCP servers are connected, this defines functions inside Pyodide like 
+  `mcp_list_tools()`, `mcp_tool_schema()`, and `async def mcp_call(server, tool)`. 
+  These enable Python code to invoke external tools.
+
+- The REPL Execution Loop (lines 807-960):
+  A `for` loop that runs up to `MAX_CALLS` times:
+  1. Checks global token/cost budgets.
+  2. Calls `generate_code` to ask the LLM for Python code.
+  3. Adds the generated assistant response to the conversation history.
+  4. Runs the generated code inside Pyodide using `pyodide.runPythonAsync(code)`.
+  5. If an exception occurs, catches the error and appends it to the console buffer.
+  6. Checks if the LLM set the `__final_result_set__` flag (called `FINAL`).
+     - If yes, runs Ajv JSON Schema validation on the returned object.
+     - If validation fails, resets the final flag, prints the schema errors 
+       in stdout, and loops again (letting the LLM read the errors and fix it).
+     - If validation succeeds, returns the result!
+  7. If `FINAL` wasn't called, appends the stdout console buffer to the prompt 
+     messages and loops to step 2.
+
+
+================================================================================
+SECTION 2.3: SYSTEM PROMPTS & ABLATIONS (src/prompt.ts)
+================================================================================
+
+What is the goal of this file?
+- System prompts guide the LLM on how to behave, how to use the REPL, and how 
+  to call tools and subagents. This file constructs the prompt and supports 
+  ablation (removing certain features to test agent performance).
+
+Key parts of the code explained:
+
+- `SYSTEM_PROMPT` & `LEAF_AGENT_SYSTEM_PROMPT`:
+  Large markdown templates instructing the LLM:
+  - "You can interact with Python by writing Python code."
+  - "A print() statement loads results into your context."
+  - "Use llm_query to delegate, but compress data first."
+  - "Use FINAL() to return the answer."
+
+- `removeBetween(text, startMarker, endMarker)`:
+  A utility helper. If we want to ablate tools, it finds the marker `** Tools **` 
+  and removes all text up to the next marker (e.g. `** Output schema **`).
+
+- `buildSystemPrompt(isLeaf, opts)`:
+  Assembles the system prompt. If it's a leaf agent (maximum recursion depth 
+  reached), it uses `LEAF_AGENT_SYSTEM_PROMPT` (which removes `llm_query` guidance 
+  since leaf agents aren't allowed to delegate). If `enableTools` or 
+  `enableStructuredIo` are disabled in the config, it trims the corresponding 
+  guideline text blocks out of the prompt.
+
+
+================================================================================
+SECTION 2.4: ACP CODING AGENTS GATEWAY (src/acp.ts)
+================================================================================
+
+What is the goal of this file?
+- Agent Client Protocol (ACP) is a specification for coding agents (Claude Code, 
+  Codex, opencode). This file lets fast-rlm run these agents as "models". The 
+  agent is given the system prompt and replies with a ```` ```repl ```` block 
+  which fast-rlm runs in Pyodide.
+
+Key parts of the code explained:
+
+- Tool Stripping (lines 36-60):
+  If Claude Code is allowed to run its native bash or file tools, it will fetch 
+  the source file and generate answers internally, bypassing the Pyodide loop. 
+  To prevent this, `acp.ts` defines configuration objects:
+  - `CLAUDE_CODE_CONFIG` blocks bash, reads, writes, edits, and web searches.
+  - `OPENCODE_CONFIG` sets bash, read, edit, glob, and grep to "deny".
+
+- Spawning the Agent Sandbox (lines 151-193):
+  1. Creates a temporary directory using `Deno.makeTempDir()`.
+  2. Writes the restriction configuration files (like `.claude/settings.json`) 
+     into the temporary directory.
+  3. Initializes the ACP client provider pointing its `cwd` to this temp directory.
+  4. Calls `generateText()` using the ACP language model.
+  5. The agent, starting up in the temp folder, reads the permission configurations 
+     and disables its own tool capabilities, acting as a pure text model!
+  6. Cleans up and deletes the temporary folder.
+
+
+================================================================================
+SECTION 2.5: MODEL CONTEXT PROTOCOL (src/mcp.ts)
+================================================================================
+
+What is the goal of this file?
+- Exposes Model Context Protocol (MCP) servers (like filesystem servers, web 
+  searchers, database connection engines) inside the Pyodide REPL.
+
+Key parts of the code explained:
+
+- `connectMcpServers(configs)`:
+  Iterates over the server configurations:
+  - If it's an HTTP server, connects via `StreamableHTTPClientTransport`.
+  - If it's a stdio server (local commands like `npx` or `uvx`), connects via 
+    `StdioClientTransport`, spawning the process in the host system.
+  - Queries `client.listTools()`, `client.listResources()`, and 
+    `client.listResourceTemplates()` to fetch tool schemas and directories.
+  - Returns a handle containing `callTool()` and `readResource()` which bridge 
+    parameters to the active MCP client connections.
+
+
+--------------------------------------------------------------------------------
+3. ANALOGIES FOR EVERYDAY EXPLANATIONS
+--------------------------------------------------------------------------------
+
+To explain these concepts simply to your faculty, use these real-world analogies:
+
+1. THE PYODIDE WASM SANDBOX: "The Isolated Whiteboard"
+   - Imagine a software developer working in a high-security bank. Instead of 
+     giving them access to the real production server, you give them a clean, 
+     isolated whiteboard with a marker. They can draw diagrams and solve math 
+     equations, but they cannot touch the bank vault. Pyodide is this whiteboard. 
+     The LLM writes Python code to compute answers, but cannot damage the host PC.
+
+2. RECURSION & SUB-AGENTS: "The Project Manager and Interns"
+   - A project manager (Root Agent) is asked to analyze 10 huge company documents. 
+     Instead of reading all of them, the manager hires 10 interns (Sub-agents). 
+     Each intern is given 1 document to summarize. The interns do their work in 
+     separate desks (sandbox) and return a 1-page summary to the manager's desk 
+     (REPL variables). The manager aggregates the summaries and makes a decision.
+
+3. THE COMPRESSION GUARD: "The Lazy Mail Forwarder"
+   - Imagine a worker who has to forward mail. Instead of sorting through the mail, 
+     they just forward the entire massive mailbag to their assistant. The office 
+     manager (Compression Guard) stops them and says: "No! Sorting this is your 
+     job. Don't waste the assistant's time. Filter it first, or write a summary."
+
+4. STRUCTURED OUTPUT VALIDATION: "The Strict Editor"
+   - An author writes a report and hands it to a strict editor (Ajv JSON Schema validator). 
+     The editor looks at page 1 and says: "Line 3 is missing a date, and Section 5 
+     should be a list of names, not a paragraph." The author takes the report back, 
+     makes the exact edits on the spot, and hands it back. They don't have to rewrite 
+     the whole book from scratch.
+
+5. ACP TOOL STRIPPING: "Removing the Smartphone"
+   - You want to test a student's mental math skills. If they have a smartphone, 
+     they will just use the calculator (native agent tools like bash). To test 
+     them fairly, you take away their smartphone (write restriction config files 
+     to the workspace) and give them only paper and a pencil (the Pyodide REPL).
+================================================================================

@@ -1,0 +1,34 @@
+
+=== oolong-synth: 3 sample(s), concurrency=4 ===
+
+[done 2/3] task=counting ctx_len=1024
+    ✔ pred='Label: correct' expected='correct'  ($0.0014, 5,337 tok)
+
+[done 3/3] task=counting ctx_len=1024
+    ✔ pred='Answer: incorrect is more common than correct' expected='more common than'  ($0.0009, 4,576 tok)
+
+[done 1/3] task=counting ctx_len=1024
+    ✔ pred='Label: incorrect' expected='incorrect'  ($0.0010, 4,721 tok)
+
+
+=== oolong-synth results — model: qwen3:8b ===
+#  sample                       ok   input   cached-in  output  cost ($)
+------------------------------------------------------------------------
+1  task=counting, ctx_len=1024  ✔    4,096   0          625     0.0010  
+2  task=counting, ctx_len=1024  ✔    4,096   0          1,241   0.0014  
+3  task=counting, ctx_len=1024  ✔    4,096   0          480     0.0009  
+------------------------------------------------------------------------
+   TOTAL                        3/3  12,288  0          2,346   0.0033  
+
+--- oolong-synth summary ---
+  model:                    qwen3:8b
+  accuracy:                 3/3 = 100.0%
+  total prompt tokens:      12,288
+  total completion tokens:  2,346
+  total cached tokens:      0
+  total reasoning tokens:   0
+  total llm calls:          3
+  total llm time:           556.44 s
+  total python time:        0.01 s
+  completion throughput:    4.2 tok/s
+  total cost:               $0.00325

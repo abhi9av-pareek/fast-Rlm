@@ -158,8 +158,8 @@ The child subagent enforces the schema the same way. This removes parsing on the
 from fast_rlm import run, RLMConfig
 
 config = RLMConfig.default()
-config.primary_agent = "minimax/minimax-m2.5"
-config.sub_agent = "minimax/minimax-m2.5"
+config.primary_agent = "qwen3:8b"
+config.sub_agent = "qwen3:8b"
 config.max_depth = 5
 config.max_money_spent = 2.0
 

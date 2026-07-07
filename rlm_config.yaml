@@ -6,7 +6,7 @@ truncate_len: 2000
 max_money_spent: 0.2
 # API retry / timeout
 api_max_retries: 3
-api_timeout_ms: 30000
+api_timeout_ms: 600000
 # Ablation toggles (default true). Set false to remove the capability from the
 # agent's REPL and strip it from the system prompt (applies to root + sub-agents).
 enable_tools: true

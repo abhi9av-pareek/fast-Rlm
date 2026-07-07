@@ -1,0 +1,284 @@
+================================================================================
+          FAST-RLM: TEACHING GUIDE & CONCEPTS EXPLAINER FOR FACULTY REVIEW
+================================================================================
+Author: Antigravity AI Pair
+Target Audience: Faculty Review Panel
+Date: June 28, 2026
+Workspace Path: /Users/abhi9av/Desktop/fast-rlm
+================================================================================
+
+--------------------------------------------------------------------------------
+1. INTRODUCTION: WHAT ARE RECURSIVE LANGUAGE MODELS (RLMs)?
+--------------------------------------------------------------------------------
+Large Language Models (LLMs) are historically constrained by two physical limits:
+  1. Context Window Size: The maximum number of tokens they can read at once.
+  2. Sequential Execution: They process prompts in a single forward pass, 
+     making complex reasoning and iterative correction difficult.
+
+Recursive Language Models (RLMs) change the paradigm:
+Rather than feeding an entire dataset into the LLM prompt and asking for a single
+answer, we give the LLM an interactive external Python REPL. The LLM can write
+code to explore, filter, slice, and transform data programmatically. 
+
+If the subtask is still too large, the LLM can recursively invoke sub-agents
+to solve smaller parts of the problem. Crucially, the sub-agents' outputs are 
+returned as symbols or variables inside the parent agent's REPL, rather than 
+cluttering the parent LLM's context.
+
+KEY BENEFIT: RLMs allow an LLM to interact with arbitrarily large context 
+(e.g., millions of lines of transcripts, logs, or databases) by writing code 
+to explore it, rather than fitting all text into a single prompt window.
+
+--------------------------------------------------------------------------------
+2. SYSTEM ARCHITECTURE & DATA FLOW
+--------------------------------------------------------------------------------
+Below is the architectural data path of fast-rlm:
+
++------------------+           Pipes payload          +----------------------+
+| Python Wrapper   | ------------------------------> | Deno Orchestrator    |
+| (fast_rlm package)| <------------------------------ | (src/subagents.ts)   |
++------------------+         Returns JSON result     +----------------------+
+                                                               |
+                                                 Spawns WASM   | Bridges JS <-> Py
+                                                               v
+                                                     +--------------------+
+                                                     | Pyodide Python     |
+                                                     | Sandbox (REPL)     |
+                                                     +--------------------+
+                                                               |
+                                                               | Await llm_query()
+                                                               v
+                                                     +--------------------+
+                                                     | Subagent execution |
+                                                     | (Recursion Depth)  |
+                                                     +--------------------+
+
+- Python Frontend: Serves as a developer-friendly library API (pip installable) 
+  and a CLI entry point.
+- Deno Host: Orchestrates the runtime. Deno is chosen for its fast start time, 
+  built-in TypeScript compilation, and robust security sandbox options.
+- Pyodide WASM Sandbox: A WebAssembly-compiled Python interpreter that runs 
+  inside the Deno process. It provides isolated, safe execution of LLM-generated 
+  Python code. No code can write to or read from the user's host filesystem 
+  unless explicitly allowed.
+- Model Backends: Connects to OpenAI-compatible APIs (OpenRouter, DeepSeek, etc.),
+  Vertex AI (Google Gemini via ADC auth), Native Anthropic API, or local 
+  ACP (Agent Client Protocol) coding agents.
+
+--------------------------------------------------------------------------------
+3. TECHNICAL PILLARS (THE INNOVATIONS OF FAST-RLM)
+--------------------------------------------------------------------------------
+
+A. Multi-Turn REPL Execution Loop:
+The LLM plans and generates code wrapped inside a ```repl block. The engine 
+extracts this code, runs it in Pyodide, captures standard output (stdout) and 
+errors (stderr), and feeds them back into the LLM's prompt. The LLM repeats 
+this loop (up to max_calls_per_subagent) until it calls FINAL(...) to return 
+the actual result. The state of variables is preserved across turns (like a Jupyter notebook).
+
+B. Recursive Delegation (llm_query):
+When the LLM encounters a complex task, it calls `await llm_query(context, instruction)`.
+This pauses the current agent, initializes a brand new Pyodide sandbox at 
+depth + 1, runs the sub-agent, and returns the sub-agent's FINAL value directly 
+back as a Python object in the parent's environment.
+
+C. The Compression Guard (Self-Check Loop):
+Forwarding huge contexts down a recursion tree wastes tokens. The Compression 
+Guard checks the character length of the child subagent context vs. the parent 
+agent context. If the child's context size is >= compression_ratio * parent's context 
+size (meaning it was not compressed), a self-confirm prompt is sent to the LLM. 
+The LLM must reply with YES (to bypass it, e.g. for map operations) or NO. 
+If NO, it must provide the Python code to filter/slice the context, and the call is rejected.
+
+D. Parallelization via batch_llm_query:
+Running recursive subagents sequentially is extremely slow. To fan out concurrently, 
+the REPL implements `await batch_llm_query(*queries)`. It runs multiple subagents 
+in parallel (leveraging asyncio.gather under the hood) but handles exactly 
+ONE compression guard check for the entire batch. A custom failsafe overrides 
+asyncio.gather inside the REPL to raise an error if an agent attempts to pass 
+llm_queries into gather directly, guiding them toward the batch utility.
+
+E. Structured Input/Output Validation:
+- Structured Input: Dictionaries or lists passed as context are probed at step 0, 
+  showing the LLM a flat keys/previews schema so it knows how to index variables.
+- Structured Output: The FINAL value is validated against a Pydantic model or 
+  JSON Schema using Ajv. If validation fails, the error details are sent to the 
+  LLM, allowing it to self-correct and re-execute FINAL in the same turn without 
+  recomputing everything.
+
+F. Securing Secrets & Custom Tools:
+User-defined tools are Python functions. Their source code is inspected via 
+`inspect.getsource()` and loaded into Pyodide. Credentials (like API keys) are 
+injected into Pyodide's `os.environ` via host-side configurations. The LLM never 
+sees the keys in the prompt, keeping credentials secure.
+
+--------------------------------------------------------------------------------
+4. CODEBASE FILE WALKTHROUGH (SEQUENTIAL)
+--------------------------------------------------------------------------------
+
+=== PYTHON WRAPPER FILES (fast_rlm/) ===
+
+1. [__init__.py](file:///Users/abhi9av/Desktop/fast-rlm/fast_rlm/__init__.py)
+   Exposes the public library interface: `run` and the `RLMConfig` class.
+
+2. [_runner.py](file:///Users/abhi9av/Desktop/fast-rlm/fast_rlm/_runner.py)
+   The orchestrator on the Python client side. 
+   - Defines RLMConfig (dataclass for primary_agent, sub_agent, budgets, thresholds).
+   - Loads defaults from `rlm_config.yaml`.
+   - Converts Python/Pydantic schemas into raw JSON Schemas.
+   - Extracts source code of user tools using `inspect.getsource()`.
+   - Writes variables, environment variables, tools, and schemas to temp files.
+   - Executes Deno via subprocess (`deno run src/subagents.ts`) and parses outputs.
+
+3. [_cli.py](file:///Users/abhi9av/Desktop/fast-rlm/fast_rlm/_cli.py)
+   Provides CLI tools:
+   - `fast-rlm` command-line utility for running prompts directly in the shell.
+   - `fast-rlm-log` log viewer that prints JSONL stats or launches an interactive 
+     Terminal UI (TUI) logs viewer via `bun`.
+
+
+=== DENO TYPESCRIPT FILES (src/) ===
+
+4. [config.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/config.ts)
+   Loads and parses `rlm_config.yaml` using Deno's standard `@std/yaml` module. 
+   Defines the TypeScript `RlmConfig` interfaces.
+
+5. [acp.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/acp.ts)
+   Implements support for local coding agents using the Agent Client Protocol (ACP).
+   - Built-in presets for `claude-code`, `codex`, and `opencode`.
+   - Tool Stripping: To prevent the coding agent from cheating (running bash/file 
+     read commands internally instead of executing them in Pyodide), it writes 
+     denial settings (e.g. `.claude/settings.json`, `opencode.json`) to a temp 
+     directory before launching the agent.
+   - Handles JWT token generation/signing for authentications.
+
+6. [anthropic.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/anthropic.ts)
+   Native Anthropic API Messages client. Uses official `@anthropic-ai/sdk` and 
+   handles token/cache hit calculations. Falls back to OpenAI-compatible base URLs 
+   if keys are missing.
+
+7. [vertex.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/vertex.ts)
+   Google Cloud Vertex AI integration.
+   - Authenticates using Application Default Credentials (ADC) via `gcloud` CLI 
+     tokens or service account JWTs.
+   - Configures Vertex endpoint URL dynamically based on project/location variables.
+
+8. [call_llm.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/call_llm.ts)
+   Low-level LLM gateway. Maps generic completion calls to the correct API provider, 
+   sets system prompts, parses markdown ```` ```repl ```` code blocks, and tracks 
+   token usage. Also houses `confirmDelegation` for the compression guard.
+
+9. [logging.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/logging.ts)
+   Standardized JSONL logging backend (using Pino). Logs timestamps, prompt tokens, 
+   step codes, execution outputs, and errors for debugability.
+
+10. [ui.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/ui.ts)
+    Terminal graphics formatter. Draws boxes (`boxen`), colors output (`chalk`), 
+    adds line numbers, and manages progress spinners (`yocto-spinner`).
+
+11. [usage.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/usage.ts)
+    Global tokens, call counts, and cost trackers. Ensures budget limits are 
+    enforced across all recursive branches concurrently.
+
+12. [mcp.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/mcp.ts)
+    Model Context Protocol (MCP) host manager.
+    - Connects to stdio or HTTP MCP servers.
+    - Discovers tools, resources, and templates dynamically.
+    - Provides bridging hooks (`callTool` and `readResource`) to Pyodide.
+
+13. [subagents.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/subagents.ts)
+    The central engine logic of fast-rlm.
+    - Parses command-line inputs and reads context query from stdin.
+    - Spawns the WebAssembly-compiled **Pyodide** runtime.
+    - Sets up Python environment bridges (injects context, LLM hooks, MCP hooks).
+    - Installs pip dependencies like `requests` and `httpx` inside WASM.
+    - Orchestrates the REPL loop: calls LLM -> extracts code -> executes -> checks
+      for FINAL call -> runs output validation -> loops.
+
+14. [view_logs.ts](file:///Users/abhi9av/Desktop/fast-rlm/src/view_logs.ts)
+    Pino JSONL log file parser. Generates run hierarchies, token statistics, and 
+    hierarchical visual representation trees of the recursion calls.
+
+--------------------------------------------------------------------------------
+5. KEY DEMO EXAMPLES SHOWCASE
+--------------------------------------------------------------------------------
+
+- [http_smoke_test.py](file:///Users/abhi9av/Desktop/fast-rlm/examples/http_smoke_test.py)
+  Smoke test verifying that networked HTTP requests (using `requests.get`) work 
+  flawlessly inside the WASM Pyodide sandbox. Pyodide-http intercepts Python network 
+  calls and routes them through the host Deno's `fetch` API.
+
+- [env_secret_vault.py](file:///Users/abhi9av/Desktop/fast-rlm/examples/env_secret_vault.py)
+  Showcases parallel subagents, custom tools, and secure credentials. Encrpyted 
+  messages are decrypted inside Pyodide using a `vault_decrypt` tool. Credentials 
+  (`VAULT_KEY` and `VAULT_PEPPER`) are injected into the sandbox env vars without 
+  leaking into the LLM prompt. Spawns 5 parallel subagents to process decrypts 
+  and consolidates them into a structured Pydantic report.
+
+- [parallel_r_count.py](file:///Users/abhi9av/Desktop/fast-rlm/examples/parallel_r_count.py)
+  Showcases concurrent subagent execution using `batch_llm_query` to generate 
+  6 lists of names (fruits, animals, US states, etc.) simultaneously, count the 
+  letter 'r' in each, and compile them into a structured result.
+
+- [structured_io.py](file:///Users/abhi9av/Desktop/fast-rlm/examples/structured_io.py)
+  Demonstrates structured input/output validation. Context is passed as a complex 
+  dictionary and the final result is validated against a Pydantic model (`Verdict`).
+
+--------------------------------------------------------------------------------
+6. FACULTY PRESENTATION CHEAT SHEET & HARD QUESTIONS PREP
+--------------------------------------------------------------------------------
+
+SLIDES & TALKING POINTS SUGGESTION:
+- Slide 1: The Context Window Crisis. Standard context windows are expensive 
+  and noisy. RLMs introduce *Active Context Manipulation* using Python code.
+- Slide 2: Pyodide Sandbox. How we safely execute untrusted AI-generated code 
+  inside a WebAssembly virtual machine.
+- Slide 3: Recursive Task Decomposition. Breaking large tasks into tree nodes 
+  and returning results as Python program variables.
+- Slide 4: Efficiency Guards. The Compression Guard and `batch_llm_query` 
+  to minimize network calls, API latency, and billing costs.
+- Slide 5: Strict Evaluation. Ensuring structured guarantees on LLM answers 
+  using automated JSON Schema self-correction loops.
+
+---
+
+ANTICIPATED Q&A (THE TOUGHEST FACULTY QUESTIONS & ANSWERS):
+
+Q1: Why use Deno instead of standard Node.js for the runtime orchestrator?
+A1: Deno starts up significantly faster than Node.js, compiles TypeScript natively 
+    without external build tools, and features a granular permission model 
+    (e.g., `--allow-net`, `--allow-read`). This ensures safety and speed, 
+    especially when fanning out multiple parallel subagents.
+
+Q2: If Pyodide runs inside a WASM sandbox, how does `requests.get()` fetch live web APIs?
+A2: Pyodide does not have direct TCP socket access. fast-rlm uses `pyodide-http` 
+    to patch Python's standard `urllib` and `requests` library. When Python code 
+    attempts a network call, it is intercepted and bridged out to Deno's native 
+    async `fetch` API, which performs the actual network request on the host 
+    and returns the response payload back to WASM.
+
+Q3: What happens when an LLM writes code that runs into an infinite loop or crashes?
+A3: The code is executed in Pyodide using `runPythonAsync`. If the code crashes 
+    with a traceback, fast-rlm captures the error stack and passes it back to the 
+    LLM as a prompt turn. If there is a budget limit, the REPL loop step counter 
+    (`i`) increments, and we have global caps on calls (`max_global_calls`) and 
+    execution time (`api_timeout_ms`) to prevent hangs or resource leaks.
+
+Q4: Why does fast-rlm prevent ACP agents (Claude Code, opencode) from using their 
+    native tools, and how does it achieve this?
+A4: ACP agents have powerful built-in tools (bash, file systems). If left unrestricted, 
+    they will solve tasks using their native host-access tools and return hardcoded 
+    results, bypassing the observable, sandboxed Pyodide REPL loop. fast-rlm writes 
+    throwaway configuration overrides (like denying Bash/Read/Write in `.claude/settings.json` 
+    or `opencode.json`) inside a temporary folder. When the ACP provider starts 
+    the agent inside that folder, the agent inherits the restrictions and acts as a 
+    pure text generator, delegating all computing to the Pyodide environment instead.
+
+Q5: What is the primary function of the "Compression Guard"?
+A5: In recursive pipelines, parent agents are prone to forwarding large, unfiltered 
+    datasets to children, wasting tokens and context. The Compression Guard evaluates 
+    the character length of the child's input. If it exceeds a ratio of the parent's context 
+    (default 60%), it forces the LLM to self-confirm the action. The LLM must justify 
+    the call or write code in its own REPL to summarize/filter the dataset before delegation, 
+    fostering optimal, token-efficient designs.
+================================================================================

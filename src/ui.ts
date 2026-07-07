@@ -100,47 +100,48 @@ export function printStep(data: StepData): void {
 
     // Usage panel
     if (usage) {
-        const fmt = (v: number | undefined | null, color: typeof chalk.cyan) =>
-            v != null ? color(v.toLocaleString()) : color("Unknown");
-        const fmtCost = (v: number | undefined | null) =>
-            v != null ? chalk.green("$" + v.toFixed(6)) : chalk.green("Unknown");
+        const row = (label: string, value: string, color?: (s: string) => string) => {
+            const paddedVal = value.padStart(11);
+            const coloredVal = color ? color(paddedVal) : paddedVal;
+            return `${label.padEnd(17)}${coloredVal}`;
+        };
 
-        // Step line
-        const stepParts = [
-            `${fmt(usage.prompt_tokens, chalk.cyan)} prompt`,
-            `${fmt(usage.completion_tokens, chalk.cyan)} completion`,
-        ];
-        if (usage.cached_tokens > 0) {
-            stepParts.push(`${fmt(usage.cached_tokens, chalk.yellow)} cached`);
-        }
-        if (usage.reasoning_tokens > 0) {
-            stepParts.push(`${fmt(usage.reasoning_tokens, chalk.magenta)} reasoning`);
-        }
-        const stepLine = `${chalk.bold("Step:")}  ${stepParts.join(", ")} | Cost: ${fmtCost(usage.cost)}`;
+        const lines: string[] = [];
+        lines.push(chalk.bold("Step"));
+        lines.push(row("Prompt", (usage.prompt_tokens || 0).toLocaleString(), chalk.cyan));
+        lines.push(row("Completion", (usage.completion_tokens || 0).toLocaleString(), chalk.cyan));
+        lines.push(row("Cached", (usage.cached_tokens || 0).toLocaleString(), chalk.yellow));
+        lines.push(row("Reasoning", (usage.reasoning_tokens || 0).toLocaleString(), chalk.magenta));
 
-        // Total line
-        let totalLine = "";
         if (totalUsage) {
-            const totalParts = [
-                `${fmt(totalUsage.prompt_tokens, chalk.cyan)} prompt`,
-                `${fmt(totalUsage.completion_tokens, chalk.cyan)} completion`,
-            ];
-            if (totalUsage.cached_tokens > 0) {
-                totalParts.push(`${fmt(totalUsage.cached_tokens, chalk.yellow)} cached`);
-            }
-            if (totalUsage.reasoning_tokens > 0) {
-                totalParts.push(`${fmt(totalUsage.reasoning_tokens, chalk.magenta)} reasoning`);
-            }
-            totalLine = `\n${chalk.bold("Total:")} ${totalParts.join(", ")} | Cost: ${fmtCost(totalUsage.cost)}`;
+            lines.push("");
+            lines.push(chalk.bold("Run Total"));
+            lines.push(row("Prompt", (totalUsage.prompt_tokens || 0).toLocaleString(), chalk.cyan));
+            lines.push(row("Completion", (totalUsage.completion_tokens || 0).toLocaleString(), chalk.cyan));
+            lines.push(row("Cached", (totalUsage.cached_tokens || 0).toLocaleString(), chalk.yellow));
+            lines.push(row("Reasoning", (totalUsage.reasoning_tokens || 0).toLocaleString(), chalk.magenta));
+
+            lines.push("");
+            const llmCalls = totalUsage.llm_calls ?? 0;
+            const llmTime = totalUsage.llm_time ?? 0;
+            const pythonTime = totalUsage.python_time ?? 0;
+            const speed = llmTime > 0 ? (totalUsage.completion_tokens / llmTime) : 0;
+
+            lines.push(row("LLM Calls", llmCalls.toString()));
+            lines.push(row("LLM Time", `${llmTime.toFixed(2)} s`));
+            lines.push(row("Python Time", `${pythonTime.toFixed(2)} s`));
+            lines.push(row("Completion Speed", `${speed.toFixed(1)} tok/s`));
+
+            const costVal = totalUsage.cost ?? 0;
+            lines.push(row("Estimated Cost", `$${costVal.toFixed(5)}`, chalk.green));
         }
 
-        parts.push(boxen(stepLine + totalLine, {
+        parts.push(boxen(lines.join("\n"), {
             title: "Usage",
             titleAlignment: "left",
             borderColor: "cyan",
             borderStyle: "round",
             padding: { left: 1, right: 1, top: 0, bottom: 0 },
-            width: w,
         }));
     }
 

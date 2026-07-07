@@ -62,6 +62,7 @@ def exact_match(pred: Any, answer: Any) -> "tuple[bool, str]":
 
 def numeric_match(pred: Any, answer: Any, tol: float = 0.0) -> "tuple[bool, str]":
     """Compare as numbers. Pulls the first number out of strings if needed."""
+
     def to_num(x: Any) -> Optional[float]:
         if isinstance(x, (int, float)):
             return float(x)
@@ -96,7 +97,7 @@ def llm_judge(
     prediction: Any,
     references: Any,
     *,
-    model: str = "minimax/minimax-m3",
+    model: str = "qwen3:8b",
     question: Optional[str] = None,
     timeout: int = 120,
 ) -> dict:
@@ -107,10 +108,16 @@ def llm_judge(
     `verbose` flags whether the answer is much longer than a concise reply needs.
     Uses the same OpenAI-compatible endpoint as fast-rlm. Fails closed on error.
     """
-    api_key = os.environ.get("RLM_MODEL_API_KEY") or os.environ.get("OPENROUTER_API_KEY")
+    api_key = os.environ.get("RLM_MODEL_API_KEY") or os.environ.get(
+        "OPENROUTER_API_KEY"
+    )
     base_url = os.environ.get("RLM_MODEL_BASE_URL", "https://openrouter.ai/api/v1")
     if not api_key:
-        return {"correct": False, "verbose": False, "reason": "judge error: RLM_MODEL_API_KEY not set"}
+        return {
+            "correct": False,
+            "verbose": False,
+            "reason": "judge error: RLM_MODEL_API_KEY not set",
+        }
 
     refs = references if isinstance(references, list) else [references]
     ref_str = " | ".join(str(r) for r in refs)
@@ -129,8 +136,11 @@ def llm_judge(
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": "You grade question-answering. Be lenient on wording "
-             "and length when judging correctness; assess verbosity separately."},
+            {
+                "role": "system",
+                "content": "You grade question-answering. Be lenient on wording "
+                "and length when judging correctness; assess verbosity separately.",
+            },
             {"role": "user", "content": user},
         ],
         "temperature": 0,
@@ -138,7 +148,10 @@ def llm_judge(
     req = urllib.request.Request(
         f"{base_url}/chat/completions",
         data=json.dumps(payload).encode(),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
     )
     try:
         resp = json.loads(urllib.request.urlopen(req, timeout=timeout).read())
@@ -159,7 +172,7 @@ def judge_correct(
     prediction: Any,
     references: Any,
     *,
-    model: str = "minimax/minimax-m3",
+    model: str = "qwen3:8b",
     question: Optional[str] = None,
 ) -> "tuple[bool, str]":
     """Scorer wrapper around llm_judge -> (is_correct, detail with verbose flag)."""
@@ -206,9 +219,18 @@ def run_benchmark(
     sem = asyncio.Semaphore(concurrency)
 
     async def run_one(i: int, ex: Example) -> dict:
-        row = {"meta": ex.meta, "correct": False, "cost": 0.0,
-               "total_tokens": 0, "input": 0, "cached": 0, "output": 0,
-               "error": None, "detail": ""}
+        row = {
+            "meta": ex.meta,
+            "correct": False,
+            "cost": 0.0,
+            "total_tokens": 0,
+            "input": 0,
+            "cached": 0,
+            "output": 0,
+            "error": None,
+            "detail": "",
+            "total_usage": None,
+        }
         async with sem:
             try:
                 r = await asyncio.to_thread(
@@ -228,9 +250,12 @@ def run_benchmark(
                 row["cached"] = usage.get("cached_tokens") or 0
                 row["input"] = (usage.get("prompt_tokens") or 0) - row["cached"]
                 row["output"] = usage.get("completion_tokens") or 0
+                row["total_usage"] = r.get("total_usage")
                 # scorer receives the whole Example (so judges can use the
                 # question/meta) and may be an LLM judge (network) → keep off loop.
-                row["correct"], row["detail"] = await asyncio.to_thread(scorer, pred, ex)
+                row["correct"], row["detail"] = await asyncio.to_thread(
+                    scorer, pred, ex
+                )
             except Exception as e:  # one bad sample shouldn't kill the run
                 row["error"] = str(e)
                 row["detail"] = f"ERROR: {e}"
@@ -238,8 +263,11 @@ def run_benchmark(
         tag = " ".join(f"{k}={v}" for k, v in ex.meta.items())
         mark = "✔" if row["correct"] else ("⚠" if row["error"] else "✗")
         print(f"[done {i + 1}/{n}] {tag}".rstrip())
-        print(f"    {mark} {row['detail']}  "
-              f"(${row['cost']:.4f}, {row['total_tokens']:,} tok)\n", flush=True)
+        print(
+            f"    {mark} {row['detail']}  "
+            f"(${row['cost']:.4f}, {row['total_tokens']:,} tok)\n",
+            flush=True,
+        )
         return row
 
     async def _gather() -> "list[dict]":
@@ -248,20 +276,44 @@ def run_benchmark(
     rows = asyncio.run(_gather())
     n_correct = sum(r["correct"] for r in rows)
     n_err = sum(r["error"] is not None for r in rows)
-    total_cost = sum(r["cost"] for r in rows)
-    total_tok = sum(r["total_tokens"] for r in rows)
 
+    from fast_rlm.usage import UsageAccumulator
+    accumulator = UsageAccumulator()
+    for r in rows:
+        if r.get("total_usage"):
+            accumulator.accumulate(r["total_usage"])
+        else:
+            accumulator.accumulate({
+                "prompt_tokens": r["input"] + r["cached"],
+                "completion_tokens": r["output"],
+                "cached_tokens": r["cached"],
+                "cost": r["cost"],
+                "total_tokens": r["total_tokens"],
+            })
+
+    stats = accumulator.stats
     model = (config.primary_agent if config is not None else None) or "default"
     print_results_table(name, model, rows)
 
     print(f"\n--- {name} summary ---")
-    print(f"  model:        {model}")
-    print(f"  accuracy:     {n_correct}/{n} = {n_correct / n:.1%}" if n else "  no samples")
+    print(f"  model:                    {model}")
+    print(
+        f"  accuracy:                 {n_correct}/{n} = {n_correct / n:.1%}"
+        if n
+        else "  no samples"
+    )
     if n_err:
-        print(f"  errors:       {n_err}/{n}")
+        print(f"  errors:                   {n_err}/{n}")
     if n:
-        print(f"  total cost:   ${total_cost:.4f}  (avg ${total_cost / n:.4f}/sample)")
-        print(f"  total tokens: {total_tok:,}  (avg {total_tok // n:,}/sample)")
+        print(f"  total prompt tokens:      {stats.prompt_tokens:,}")
+        print(f"  total completion tokens:  {stats.completion_tokens:,}")
+        print(f"  total cached tokens:      {stats.cached_tokens:,}")
+        print(f"  total reasoning tokens:   {stats.reasoning_tokens:,}")
+        print(f"  total llm calls:          {stats.llm_calls}")
+        print(f"  total llm time:           {stats.llm_time:.2f} s")
+        print(f"  total python time:        {stats.python_time:.2f} s")
+        print(f"  completion throughput:    {stats.completion_tokens_per_second:.1f} tok/s")
+        print(f"  total cost:               ${stats.total_cost:.5f}")
 
     return {
         "name": name,
@@ -269,8 +321,8 @@ def run_benchmark(
         "n": n,
         "n_correct": n_correct,
         "accuracy": n_correct / n if n else 0.0,
-        "total_cost": total_cost,
-        "total_tokens": total_tok,
+        "total_cost": stats.total_cost,
+        "total_tokens": stats.total_tokens,
         "rows": rows,
     }
 
@@ -288,13 +340,21 @@ def print_results_table(name: str, model: str, rows: "list[dict]") -> None:
     body = []
     for i, r in enumerate(rows, 1):
         ok = "⚠" if r["error"] else ("✔" if r["correct"] else "✗")
-        body.append([
-            str(i), sample_label(r), ok,
-            f"{r['input']:,}", f"{r['cached']:,}", f"{r['output']:,}",
-            f"{r['cost']:.4f}",
-        ])
+        body.append(
+            [
+                str(i),
+                sample_label(r),
+                ok,
+                f"{r['input']:,}",
+                f"{r['cached']:,}",
+                f"{r['output']:,}",
+                f"{r['cost']:.4f}",
+            ]
+        )
     total = [
-        "", "TOTAL", f"{sum(r['correct'] for r in rows)}/{len(rows)}",
+        "",
+        "TOTAL",
+        f"{sum(r['correct'] for r in rows)}/{len(rows)}",
         f"{sum(r['input'] for r in rows):,}",
         f"{sum(r['cached'] for r in rows):,}",
         f"{sum(r['output'] for r in rows):,}",
@@ -320,63 +380,137 @@ def print_results_table(name: str, model: str, rows: "list[dict]") -> None:
 def base_argparser(description: str) -> argparse.ArgumentParser:
     """Common CLI flags every benchmark script shares."""
     p = argparse.ArgumentParser(description=description)
-    p.add_argument("-n", "--num-samples", type=int, default=3,
-                   help="How many examples to evaluate (default: 3).")
-    p.add_argument("--start", type=int, default=0,
-                   help="Index into the dataset to start from (default: 0).")
+    p.add_argument(
+        "-n",
+        "--num-samples",
+        type=int,
+        default=3,
+        help="How many examples to evaluate (default: 3).",
+    )
+    p.add_argument(
+        "--start",
+        type=int,
+        default=0,
+        help="Index into the dataset to start from (default: 0).",
+    )
     p.add_argument("--seed", type=int, default=0, help="Sampling seed.")
-    p.add_argument("--only", default=None,
-                   help="Comma-separated example indices (0-based) to keep after "
-                        "sampling, e.g. '0,1'. Useful to re-run just the failures.")
-    p.add_argument("-c", "--concurrency", type=int, default=4,
-                   help="How many samples to run in parallel (default: 4).")
-    p.add_argument("--verbose", action="store_true",
-                   help="Stream the deno/engine output for each run (best with -c 1).")
+    p.add_argument(
+        "--only",
+        default=None,
+        help="Comma-separated example indices (0-based) to keep after "
+        "sampling, e.g. '0,1'. Useful to re-run just the failures.",
+    )
+    p.add_argument(
+        "-c",
+        "--concurrency",
+        type=int,
+        default=4,
+        help="How many samples to run in parallel (default: 4).",
+    )
+    p.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Stream the deno/engine output for each run (best with -c 1).",
+    )
     # Model selection — applies to both root and sub-agents unless overridden.
-    p.add_argument("--model", default="minimax/minimax-m3",
-                   help="Model for both root + sub agents (default: minimax/minimax-m3).")
+    p.add_argument(
+        "--model",
+        default="qwen3:8b",
+        help="Model for both root + sub agents (default: minimax/minimax-m3).",
+    )
     p.add_argument("--primary-agent", default=None, help="Override root-agent model.")
     p.add_argument("--sub-agent", default=None, help="Override sub-agent model.")
-    p.add_argument("--acp-agents", default=None,
-                   help="JSON registry of custom ACP agents for the backdoor, e.g. "
-                        "'{\"hermes\":{\"command\":\"hermes\",\"args\":[\"acp\"]}}'. "
-                        "Prefix with @ to read from a file. Only needed for non-preset "
-                        "agents; presets like acp:opencode work via --model directly.")
-    p.add_argument("--max-depth", type=int, default=None,
-                   help="Max recursive subagent depth (default: RLMConfig's 3).")
+    p.add_argument(
+        "--acp-agents",
+        default=None,
+        help="JSON registry of custom ACP agents for the backdoor, e.g. "
+        '\'{"hermes":{"command":"hermes","args":["acp"]}}\'. '
+        "Prefix with @ to read from a file. Only needed for non-preset "
+        "agents; presets like acp:opencode work via --model directly.",
+    )
+    p.add_argument(
+        "--max-depth",
+        type=int,
+        default=None,
+        help="Max recursive subagent depth (default: RLMConfig's 3).",
+    )
     # Budget caps (cumulative across root + all subagents). None -> RLMConfig default.
-    p.add_argument("--max-prompt-tokens", type=int, default=None,
-                   help="Cumulative prompt-token cap (default: RLMConfig's 200000).")
-    p.add_argument("--max-completion-tokens", type=int, default=None,
-                   help="Cumulative completion-token cap (default: RLMConfig's 50000).")
-    p.add_argument("--max-money", type=float, default=None,
-                   help="Hard USD budget cap (default: RLMConfig's 1.0).")
+    p.add_argument(
+        "--max-prompt-tokens",
+        type=int,
+        default=None,
+        help="Cumulative prompt-token cap (default: RLMConfig's 200000).",
+    )
+    p.add_argument(
+        "--max-completion-tokens",
+        type=int,
+        default=None,
+        help="Cumulative completion-token cap (default: RLMConfig's 50000).",
+    )
+    p.add_argument(
+        "--max-money",
+        type=float,
+        default=None,
+        help="Hard USD budget cap (default: RLMConfig's 1.0).",
+    )
     # Extra LLM params spread into every chat.completions.create call.
-    p.add_argument("--temperature", type=float, default=None,
-                   help="Sampling temperature for every LLM call (e.g. 0.3).")
-    p.add_argument("--llm-kwargs", default=None,
-                   help="JSON dict of extra LLM params, e.g. '{\"top_p\": 0.9}'. "
-                        "Merged with --temperature.")
+    p.add_argument(
+        "--temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature for every LLM call (e.g. 0.3).",
+    )
+    p.add_argument(
+        "--llm-kwargs",
+        default=None,
+        help="JSON dict of extra LLM params, e.g. '{\"top_p\": 0.9}'. "
+        "Merged with --temperature.",
+    )
     # LLM-judge scoring (correct/not vs reference) instead of the default metric.
-    p.add_argument("--judge", action="store_true",
-                   help="Score with an LLM judge (correct/not) instead of the default metric.")
-    p.add_argument("--judge-model", default="minimax/minimax-m3",
-                   help="Model used for --judge scoring (default: minimax/minimax-m3).")
+    p.add_argument(
+        "--judge",
+        action="store_true",
+        help="Score with an LLM judge (correct/not) instead of the default metric.",
+    )
+    p.add_argument(
+        "--judge-model",
+        default="qwen3:8b",
+        help="Model used for --judge scoring (default: minimax/minimax-m3).",
+    )
     # Ablation toggles (default ON; pass --no-* to disable that capability).
-    p.add_argument("--no-tools", dest="enable_tools", action="store_false",
-                   help="Disable user-defined tools (agent + prompt).")
-    p.add_argument("--no-structured-io", dest="enable_structured_io",
-                   action="store_false",
-                   help="Disable output schemas / structured I/O (agent + prompt).")
-    p.add_argument("--no-compression-guard", dest="enable_compression_guard",
-                   action="store_false",
-                   help="Disable the compression guard / batch judge / gather failsafe.")
-    p.add_argument("--compression-ratio", type=float, default=None,
-                   help="Trip the guard when a child gets >= this fraction of the parent context.")
-    p.add_argument("--compression-min-chars", type=int, default=None,
-                   help="Only guard contexts at least this many chars.")
-    p.set_defaults(enable_tools=True, enable_structured_io=True,
-                   enable_compression_guard=True)
+    p.add_argument(
+        "--no-tools",
+        dest="enable_tools",
+        action="store_false",
+        help="Disable user-defined tools (agent + prompt).",
+    )
+    p.add_argument(
+        "--no-structured-io",
+        dest="enable_structured_io",
+        action="store_false",
+        help="Disable output schemas / structured I/O (agent + prompt).",
+    )
+    p.add_argument(
+        "--no-compression-guard",
+        dest="enable_compression_guard",
+        action="store_false",
+        help="Disable the compression guard / batch judge / gather failsafe.",
+    )
+    p.add_argument(
+        "--compression-ratio",
+        type=float,
+        default=None,
+        help="Trip the guard when a child gets >= this fraction of the parent context.",
+    )
+    p.add_argument(
+        "--compression-min-chars",
+        type=int,
+        default=None,
+        help="Only guard contexts at least this many chars.",
+    )
+    p.set_defaults(
+        enable_tools=True, enable_structured_io=True, enable_compression_guard=True
+    )
     return p
 
 

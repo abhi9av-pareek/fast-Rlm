@@ -92,6 +92,7 @@ export class Logger {
             depth: this.depth,
         }).info({
             event_type: "agent_end",
+            total_usage: getTotalUsage(),
         });
     }
 
@@ -148,6 +149,7 @@ export class Logger {
         }).info({
             event_type: "final_result",
             result,
+            total_usage: getTotalUsage(),
         });
 
         // Display on terminal

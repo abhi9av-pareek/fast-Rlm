@@ -25,7 +25,7 @@ import { isAcpModel } from "./acp.ts";
 import type { McpHandle, McpServersConfig } from "./mcp.ts";
 import { Logger, setLogDir, setLogPrefix, getLogFile } from "./logging.ts";
 import { startSpinner, showGlobalUsage, printStep } from "./ui.ts";
-import { trackUsage, getTotalUsage, resetUsage, trackCall, getTotalCalls } from "./usage.ts";
+import { trackUsage, getTotalUsage, resetUsage, trackCall, getTotalCalls, trackPythonTime } from "./usage.ts";
 import chalk from "npm:chalk@5";
 
 const _ajv = new Ajv({ strict: false, allErrors: true });
@@ -324,6 +324,7 @@ await micropip.install(["requests", "httpx"])
             `barely-compressed slice of your context. RLM works best when you slice/filter/` +
             `summarize in your OWN repl first and delegate only the reduced result.\n` +
             `Approve the WHOLE batch? Reply YES or NO on the first line, then a one-line reason.`;
+        const startConfirm = performance.now();
         const verdict = await confirmDelegation(
             messages, q, model_name, is_leaf_agent,
             { maxRetries: API_MAX_RETRIES, timeout: API_TIMEOUT_MS },
@@ -334,8 +335,9 @@ await micropip.install(["requests", "httpx"])
             },
             llmKwargs ?? null,
         );
+        const durationConfirm = (performance.now() - startConfirm) / 1000;
         trackCall();
-        trackUsage(verdict.usage);
+        trackUsage(verdict.usage, durationConfirm);
         return verdict.approve;
     };
     pyodide.globals.set("__js_batch_confirm__", js_batch_confirm);
@@ -713,10 +715,10 @@ ${schemaPreambleCode}if isinstance(context, dict):
 else:
     print("Context type: ", type(context))
     print(f"Context length: {len(context) if hasattr(context, '__len__') else 'N/A'}")
-    if len(context) > 500:
-        print(f"First 500 characters of str(context): ", str(context)[:500])
+    if len(context) > 5000:
+        print(f"First 2500 characters of str(context): ", str(context)[:2500])
         print("---")
-        print(f"Last 500 characters of str(context): ", str(context)[-500:])
+        print(f"Last 2500 characters of str(context): ", str(context)[-2500:])
     else:
         print(f"Context: ", context)
 ${toolsProbeCode}${mcpProbeCode}`
@@ -785,11 +787,13 @@ Output:\n${stdoutBuffer.trim()}
             `above shows the context shape and the task — make the code specific to them. Do NOT ` +
             `tell them to simply call llm_query again with the full context.`;
         const confirmSpinner = startSpinner("Confirming delegation...");
+        const startConfirm = performance.now();
         const verdict = await confirmDelegation(
             messages, confirmQuestion, model_name, is_leaf_agent, apiOpts, promptOpts, llmKwargs ?? null,
         );
+        const durationConfirm = (performance.now() - startConfirm) / 1000;
         trackCall();
-        trackUsage(verdict.usage);
+        trackUsage(verdict.usage, durationConfirm);
         if (!verdict.approve) {
             confirmSpinner.success("Delegation rejected");
             logger.logAgentEnd();
@@ -818,13 +822,15 @@ Output:\n${stdoutBuffer.trim()}
 
         const llmCallStart = now();
         const llmSpinner = startSpinner("Generating code...");
+        const startGenerate = performance.now();
         const { code, success, message, usage } = await generate_code(
             messages, model_name, is_leaf_agent, apiOpts, promptOpts, llmKwargs ?? null);
+        const durationGenerate = (performance.now() - startGenerate) / 1000;
         const llmCallEnd = now();
         messages.push(message);
 
         // Track usage globally
-        trackUsage(usage);
+        trackUsage(usage, durationGenerate);
         const totalUsage = getTotalUsage();
         if (totalUsage.cost != null && totalUsage.cost > MAX_MONEY_SPENT) {
             throw new Error(`Budget exceeded: $${totalUsage.cost.toFixed(4)} spent, limit is $${MAX_MONEY_SPENT}`);
@@ -862,6 +868,7 @@ Output:\n${stdoutBuffer.trim()}
         stdoutBuffer = "";
 
         const execStart = now();
+        const startPy = performance.now();
         try {
             await pyodide.runPythonAsync(code);
         } catch (error) {
@@ -871,6 +878,8 @@ Output:\n${stdoutBuffer.trim()}
                 stdoutBuffer += `\nError: ${error} `;
             }
         }
+        const durationPy = (performance.now() - startPy) / 1000;
+        trackPythonTime(durationPy);
         const execEnd = now();
         let truncatedText = truncateText(stdoutBuffer);
 
@@ -1101,6 +1110,7 @@ if (import.meta.main) {
                     reasoning_tokens: totalUsage.reasoning_tokens,
                     cost: totalUsage.cost,
                 },
+                total_usage: totalUsage,
                 ...(fatalError ? { error: fatalError } : {}),
             }));
         }

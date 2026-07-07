@@ -18,18 +18,17 @@ Usage:
 import ast
 import itertools
 
-from datasets import load_dataset
-
 from _harness import (
     Example,
+    _normalize,
     base_argparser,
     config_from_args,
     llm_kwargs_from_args,
     numeric_match,
     run_benchmark,
     select_only,
-    _normalize,
 )
+from datasets import load_dataset
 
 
 def oolong_scorer(pred, answer):
@@ -88,17 +87,30 @@ def build_examples(args) -> "list[Example]":
 
 def main():
     p = base_argparser(__doc__)
-    p.add_argument("--task", choices=["counting", "user", "timeline"],
-                   help="Only evaluate one task group.")
-    p.add_argument("--max-context-len", type=int, default=None,
-                   help="Skip examples whose context_len exceeds this (cheaper).")
+    p.add_argument(
+        "--task",
+        choices=["counting", "user", "timeline"],
+        help="Only evaluate one task group.",
+    )
+    p.add_argument(
+        "--max-context-len",
+        type=int,
+        default=None,
+        help="Skip examples whose context_len exceeds this (cheaper).",
+    )
     args = p.parse_args()
 
     examples = select_only(build_examples(args), args)
-    run_benchmark("oolong-synth", examples, lambda pred, ex: oolong_scorer(pred, ex.answer),
-                  config=config_from_args(args), prefix="oolong_synth",
-                  verbose=args.verbose, concurrency=args.concurrency,
-                  llm_kwargs=llm_kwargs_from_args(args))
+    run_benchmark(
+        "oolong-synth",
+        examples,
+        lambda pred, ex: oolong_scorer(pred, ex.answer),
+        config=config_from_args(args),
+        prefix="oolong_synth",
+        verbose=args.verbose,
+        concurrency=args.concurrency,
+        llm_kwargs=llm_kwargs_from_args(args),
+    )
 
 
 if __name__ == "__main__":

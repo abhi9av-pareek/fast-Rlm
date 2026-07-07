@@ -458,4 +458,18 @@ def run(
     if "error" in data:
         raise RuntimeError(f"fast-rlm subagent failed: {data['error']}")
 
+    if "total_usage" in data:
+        from fast_rlm.usage import UsageStats
+        tu = data["total_usage"]
+        data["total_usage"] = UsageStats(
+            prompt_tokens=tu.get("prompt_tokens") or 0,
+            completion_tokens=tu.get("completion_tokens") or 0,
+            cached_tokens=tu.get("cached_tokens") or 0,
+            reasoning_tokens=tu.get("reasoning_tokens") or 0,
+            total_cost=tu.get("cost") or 0.0,
+            llm_calls=tu.get("llm_calls") or 0,
+            llm_time=tu.get("llm_time") or 0.0,
+            python_time=tu.get("python_time") or 0.0,
+        )
+
     return data

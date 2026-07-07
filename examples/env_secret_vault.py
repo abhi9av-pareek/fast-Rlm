@@ -13,6 +13,7 @@ Estimated time: ~1–2 min.
 """
 
 import fast_rlm
+# pyrefly: ignore [missing-import]
 from pydantic import BaseModel
 
 
@@ -120,8 +121,8 @@ Strategy you MUST follow:
 
 if __name__ == "__main__":
     config = fast_rlm.RLMConfig()
-    config.primary_agent = "minimax/minimax-m2.5"
-    config.sub_agent = "minimax/minimax-m2.5"
+    config.primary_agent = "qwen3:8b"
+    config.sub_agent = "qwen3:8b"
     config.max_depth = 2
     config.max_calls_per_subagent = 8
     config.max_money_spent = 0.30

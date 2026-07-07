@@ -20,7 +20,11 @@ export interface Usage {
     cached_tokens: number;
     reasoning_tokens: number;
     cost: number | undefined;
+    llm_calls?: number;
+    llm_time?: number;
+    python_time?: number;
 }
+
 
 export interface CodeReturn {
     code: string;
@@ -34,16 +38,27 @@ export interface CodeReturn {
 // URL, not a requirement. The key resolves from RLM_MODEL_API_KEY, then
 // OPENAI_API_KEY, then OPENROUTER_API_KEY.
 const apiKey = Deno.env.get("RLM_MODEL_API_KEY") || Deno.env.get("OPENAI_API_KEY") || Deno.env.get("OPENROUTER_API_KEY");
-const baseURL = Deno.env.get("RLM_MODEL_BASE_URL") || "https://openrouter.ai/api/v1";
+
+function getBaseURL(modelName: string): string {
+    const envBaseURL = Deno.env.get("RLM_MODEL_BASE_URL");
+    if (envBaseURL) {
+        return envBaseURL;
+    }
+    if (/^qwen/i.test(modelName) || /^llama/i.test(modelName) || modelName.includes("local")) {
+        return "http://localhost:11434/v1";
+    }
+    return "https://openrouter.ai/api/v1";
+}
 
 const vertexMode = Deno.env.get("RLM_VERTEX_AI") === "1";
 
-// Credentials are validated per backend at the point of use, not eagerly at
-// startup — a run that only uses ACP agents needs no API key at all. The
-// OpenAI-compatible path calls this when it's the backend actually selected;
-// Vertex (ADC) and native Anthropic (ANTHROPIC_API_KEY) validate their own.
-function requireModelApiKey(): string {
+function requireModelApiKey(modelName?: string, resolvedBaseURL?: string): string {
     if (!apiKey) {
+        const isLocal = (modelName && (/^qwen/i.test(modelName) || /^llama/i.test(modelName) || modelName.includes("local"))) ||
+                        (resolvedBaseURL && (resolvedBaseURL.includes("localhost") || resolvedBaseURL.includes("127.0.0.1")));
+        if (isLocal) {
+            return "local";
+        }
         throw new Error(
             "No API key for the OpenAI-compatible backend. Set RLM_MODEL_API_KEY " +
             "(or OPENAI_API_KEY) to your key, e.g.: export RLM_MODEL_API_KEY='sk-...'. " +
@@ -69,20 +84,28 @@ export async function generate_code(
     // chat.completions.create call. Passed end-to-end from run(llm_kwargs=...).
     llmKwargs?: Record<string, unknown> | null
 ): Promise<CodeReturn> {
+    const isReasoning = /qwen3|deepseek-r1|reasoning/i.test(model_name);
+    const resolvedPromptOpts = {
+        isReasoningModel: isReasoning,
+        ...(promptOpts ?? {})
+    };
+
     // ACP agents (e.g. "acp:codex") are a separate backend — see acp.ts.
     if (isAcpModel(model_name)) {
-        return generateAcpCode(messages, model_name, is_leaf_agent, options, promptOpts, llmKwargs);
+        return generateAcpCode(messages, model_name, is_leaf_agent, options, resolvedPromptOpts, llmKwargs);
     }
+
+    const resolvedBaseURL = getBaseURL(model_name);
 
     // Claude models prefer the native Anthropic API (anthropic.ts) when a key is
     // set; on any failure fall through to the OpenAI/OpenRouter path below with the
     // original model string. Explicit Vertex (prefix or RLM_VERTEX_AI) wins.
     if (isAnthropicModel(model_name) && anthropicApiKey() && !isVertexModel(model_name) && !vertexMode) {
         try {
-            return await generateAnthropicCode(messages, model_name, is_leaf_agent, options, promptOpts, llmKwargs);
+            return await generateAnthropicCode(messages, model_name, is_leaf_agent, options, resolvedPromptOpts, llmKwargs);
         } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
-            console.error(chalk.yellow(`⚠ Anthropic endpoint unavailable (${msg}); falling back to ${baseURL}`));
+            console.error(chalk.yellow(`⚠ Anthropic endpoint unavailable (${msg}); falling back to ${resolvedBaseURL}`));
         }
     }
 
@@ -102,8 +125,8 @@ export async function generate_code(
         client = vertexClient;
     } else {
         client = new OpenAI({
-            apiKey: requireModelApiKey(),
-            baseURL,
+            apiKey: requireModelApiKey(model_name, resolvedBaseURL),
+            baseURL: resolvedBaseURL,
             maxRetries: maxRetries,
             timeout: timeout,
         });
@@ -114,7 +137,7 @@ export async function generate_code(
         const createParams: any = {
             model: resolvedModel,
             messages: [
-                { role: "system", content: buildSystemPrompt(is_leaf_agent, promptOpts ?? {}) },
+                { role: "system", content: buildSystemPrompt(is_leaf_agent, resolvedPromptOpts) },
                 ...messages
             ],
             ...(llmKwargs ?? {}),
@@ -178,16 +201,24 @@ export async function confirmDelegation(
     promptOpts?: PromptOptions,
     llmKwargs?: Record<string, unknown> | null
 ): Promise<ConfirmResult> {
+    const isReasoning = /qwen3|deepseek-r1|reasoning/i.test(model_name);
+    const resolvedPromptOpts = {
+        isReasoningModel: isReasoning,
+        ...(promptOpts ?? {})
+    };
+
+    const resolvedBaseURL = getBaseURL(model_name);
+
     if (isAcpModel(model_name)) {
-        return confirmAcpDelegation(baseMessages, confirmQuestion, model_name, is_leaf_agent, options, promptOpts, llmKwargs);
+        return confirmAcpDelegation(baseMessages, confirmQuestion, model_name, is_leaf_agent, options, resolvedPromptOpts, llmKwargs);
     }
 
     if (isAnthropicModel(model_name) && anthropicApiKey() && !isVertexModel(model_name) && !vertexMode) {
         try {
-            return await confirmAnthropicDelegation(baseMessages, confirmQuestion, model_name, is_leaf_agent, options, promptOpts, llmKwargs);
+            return await confirmAnthropicDelegation(baseMessages, confirmQuestion, model_name, is_leaf_agent, options, resolvedPromptOpts, llmKwargs);
         } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
-            console.error(chalk.yellow(`⚠ Anthropic endpoint unavailable (${msg}); falling back to ${baseURL}`));
+            console.error(chalk.yellow(`⚠ Anthropic endpoint unavailable (${msg}); falling back to ${resolvedBaseURL}`));
         }
     }
 
@@ -210,8 +241,8 @@ export async function confirmDelegation(
         client = vertexClient;
     } else {
         client = new OpenAI({
-            apiKey: requireModelApiKey(),
-            baseURL,
+            apiKey: requireModelApiKey(model_name, resolvedBaseURL),
+            baseURL: resolvedBaseURL,
             maxRetries: options?.maxRetries ?? DEFAULT_MAX_RETRIES,
             timeout: options?.timeout ?? DEFAULT_TIMEOUT_MS,
         });
@@ -221,7 +252,7 @@ export async function confirmDelegation(
     const createParams: any = {
         model: resolvedModel,
         messages: [
-            { role: "system", content: buildSystemPrompt(is_leaf_agent, promptOpts ?? {}) },
+            { role: "system", content: buildSystemPrompt(is_leaf_agent, resolvedPromptOpts) },
             ...baseMessages,
             { role: "user", content: confirmQuestion },
         ],

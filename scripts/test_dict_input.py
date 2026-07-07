@@ -10,8 +10,8 @@ Pass criteria:
 import fast_rlm
 
 config = fast_rlm.RLMConfig()
-config.primary_agent = "minimax/minimax-m2.5"
-config.sub_agent = "minimax/minimax-m2.5"
+config.primary_agent = "qwen3:8b"
+config.sub_agent = "qwen3:8b"
 config.max_depth = 1
 config.max_calls_per_subagent = 5
 config.max_money_spent = 0.10
